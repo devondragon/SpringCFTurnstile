@@ -98,9 +98,9 @@ public class TurnstileConfigProperties {
         private boolean healthCheckEnabled = true;
 
         /**
-         * The threshold percentage of errors that triggers health status degradation.
-         * A value of 10 means that if 10% or more of validation requests fail, the health status is DOWN.
-         * Defaults to 10.
+         * Service error percentage above which the health status is DOWN. The default is 10,
+         * so exactly 10% is healthy. Only successes and network or configuration failures count.
+         * The check requires at least 10 of these outcomes and uses the latest 20 within five minutes.
          */
         private int errorThreshold = 10;
     }

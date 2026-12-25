@@ -20,7 +20,7 @@ You will need a Cloudflare Account, and to create a Turnstile Widget for your si
 - Handles API requests and responses seamlessly.
 - Provides a simple interface validating Cloudflare Turnstile tokens.
 - Includes monitoring and metrics via Spring Actuator integration.
-- Health checks to verify Cloudflare connectivity and service status.
+- Health checks based on configuration and recent Turnstile validation results.
 - Detailed validation statistics for operational visibility.
 
 
@@ -247,11 +247,21 @@ The following metrics are automatically collected and can be accessed through Sp
 
 ### Health Check Endpoint
 
-A custom health indicator is included that reports on the Turnstile service status. It will check:
+The Turnstile indicator in `/actuator/health` reports `DOWN` immediately if the secret or API URL is missing.
+Otherwise it uses recent validation results. Reading the health endpoint does not call Cloudflare.
 
-- Proper service configuration (secret key, URL)
-- Error rate compared to configured threshold
-- Validation statistics
+The indicator keeps the latest 20 successful validations, network failures, or configuration failures
+from the last five minutes. Once there are at least 10 such results, it reports `DOWN` if the percentage
+of failures **exceeds** `error-threshold` (default 10%). One failure in 10 leaves the indicator `UP`.
+New successes can bring the rate back down. Old results expire even if traffic stops.
+
+Missing, blank, short, and Cloudflare-rejected tokens stay out of both the failure count and the sample size.
+They cannot trigger or hide an outage. Cloudflare's [Siteverify error codes](https://developers.cloudflare.com/turnstile/get-started/server-side-validation/#error-codes-reference)
+for missing or invalid secrets count as configuration failures, and `internal-error` counts as a network failure.
+
+When Actuator exposes details, `serviceErrorRate` and `serviceSampleCount` show the recent sample, even before
+it reaches 10 results. The existing `errorRate` detail, `getErrorRate()`, and aggregate Micrometer counters
+still include every validation attempt since startup, including rejected tokens.
 
 ### Configuration
 
@@ -266,7 +276,7 @@ ds:
         enabled: true
         # Enable/disable health check endpoint
         health-check-enabled: true
-        # Set error threshold percentage for health degradation
+        # Report DOWN above this service error percentage
         error-threshold: 10
 ```
 
@@ -296,7 +306,7 @@ Spring Cloudflare Turnstile uses Spring Boot's auto-configuration to seamlessly 
 
 5. **Metrics Layer**: Metrics collection through Micrometer and Spring Boot Actuator.
 
-6. **Health Indicators**: Health checks to verify Cloudflare connectivity and service status.
+6. **Health Indicators**: Configuration checks and recent service error rates.
 
 7. **DTO Layer**: Response objects map directly to Cloudflare's API responses.
 
