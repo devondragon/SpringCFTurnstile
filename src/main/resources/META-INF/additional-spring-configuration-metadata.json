@@ -43,7 +43,7 @@
         {
             "name": "ds.cf.turnstile.metrics.error-threshold",
             "type": "java.lang.Integer",
-            "description": "Threshold for error rate percentage that triggers health status degradation",
+            "description": "Health is DOWN when the recent service error percentage exceeds this value. Only successes and network or configuration failures count. At least 10 samples are required from the latest 20 in five minutes.",
             "defaultValue": 10
         },
         {
