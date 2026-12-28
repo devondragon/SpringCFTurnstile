@@ -18,7 +18,7 @@ group = 'com.digitalsanctuary.cf.turnstile'
 description = 'SpringBoot Cloudflare Turnstile Library'
 
 ext {
-    springBootVersion = '4.2.0'
+    springBootVersion = '4.2.1'
     lombokVersion = '1.18.48'
 }
 
