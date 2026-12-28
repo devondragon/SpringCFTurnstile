@@ -1,11 +1,14 @@
 package com.digitalsanctuary.cf.turnstile.config;
 
+import java.util.Locale;
+
+import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.boot.health.contributor.Health;
 import org.springframework.boot.health.contributor.HealthIndicator;
-import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
 import org.springframework.stereotype.Component;
 
 import com.digitalsanctuary.cf.turnstile.service.TurnstileValidationService;
+import com.digitalsanctuary.cf.turnstile.service.TurnstileValidationService.ServiceHealth;
 
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
@@ -13,8 +16,8 @@ import lombok.extern.slf4j.Slf4j;
 /**
  * Health indicator for the Cloudflare Turnstile service.
  * <p>
- * This component provides health check information for the Cloudflare Turnstile service. It checks if the service is properly configured and if the
- * service has not exceeded the configured error threshold. The health indicator can be disabled through configuration.
+ * Checks local configuration and compares recent network and configuration failures to the
+ * configured threshold. Invalid tokens affect lifetime metrics only. Checking health never contacts Cloudflare.
  * </p>
  */
 @Slf4j
@@ -22,6 +25,8 @@ import lombok.extern.slf4j.Slf4j;
 @RequiredArgsConstructor
 @ConditionalOnProperty(prefix = "ds.cf.turnstile.metrics", name = "health-check-enabled", havingValue = "true", matchIfMissing = true)
 public class TurnstileHealthIndicator implements HealthIndicator {
+
+    private static final int MIN_SERVICE_SAMPLES = 10;
 
     private final TurnstileValidationService validationService;
     private final TurnstileConfigProperties properties;
@@ -38,20 +43,23 @@ public class TurnstileHealthIndicator implements HealthIndicator {
                 return Health.down().withDetail("reason", "Turnstile URL is not configured").build();
             }
 
-            // Check if the error rate is below the threshold
-            double errorRate = validationService.getErrorRate();
+            ServiceHealth service = validationService.getServiceHealth();
             int errorThreshold = properties.getMetrics().getErrorThreshold();
 
-            Health.Builder builder =
-                    Health.up().withDetail("url", properties.getUrl()).withDetail("validationCount", validationService.getValidationCount())
-                            .withDetail("successCount", validationService.getSuccessCount())
-                            .withDetail("errorCount", validationService.getErrorCount()).withDetail("errorRate", String.format("%.2f%%", errorRate))
-                            .withDetail("responseTimeAvg", String.format("%.2fms", validationService.getAverageResponseTime()))
-                            .withDetail("usingTestCredentials", validationService.isUsingTestCredentials());
+            Health.Builder builder = Health.up()
+                    .withDetail("url", properties.getUrl())
+                    .withDetail("validationCount", validationService.getValidationCount())
+                    .withDetail("successCount", validationService.getSuccessCount())
+                    .withDetail("errorCount", validationService.getErrorCount())
+                    .withDetail("errorRate", String.format(Locale.ROOT, "%.2f%%", validationService.getErrorRate()))
+                    .withDetail("serviceErrorRate", String.format(Locale.ROOT, "%.2f%%", service.errorRate()))
+                    .withDetail("serviceSampleCount", service.sampleCount())
+                    .withDetail("responseTimeAvg", String.format(Locale.ROOT, "%.2fms", validationService.getAverageResponseTime()))
+                    .withDetail("usingTestCredentials", validationService.isUsingTestCredentials());
 
-            // If error rate exceeds threshold, report as DOWN
-            if (errorRate > errorThreshold) {
-                return builder.down().withDetail("reason", "Error rate exceeded threshold: " + errorRate + "% > " + errorThreshold + "%").build();
+            if (service.sampleCount() >= MIN_SERVICE_SAMPLES && service.errorRate() > errorThreshold) {
+                return builder.down().withDetail("reason", String.format(Locale.ROOT,
+                        "Service error rate exceeded threshold: %.2f%% > %d%%", service.errorRate(), errorThreshold)).build();
             }
 
             return builder.build();

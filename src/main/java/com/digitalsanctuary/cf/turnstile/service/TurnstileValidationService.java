@@ -1,6 +1,7 @@
 package com.digitalsanctuary.cf.turnstile.service;
 
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
@@ -8,16 +9,19 @@ import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.LongAdder;
 import org.springframework.beans.factory.annotation.Qualifier;
 import org.springframework.http.HttpHeaders;
+import org.springframework.http.HttpStatus;
 import org.springframework.http.MediaType;
 import org.springframework.web.client.HttpClientErrorException;
 import org.springframework.web.client.HttpServerErrorException;
 import org.springframework.web.client.ResourceAccessException;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientException;
 import com.digitalsanctuary.cf.turnstile.config.TurnstileConfigProperties;
 import com.digitalsanctuary.cf.turnstile.dto.TurnstileResponse;
 import com.digitalsanctuary.cf.turnstile.dto.ValidationResult;
 import com.digitalsanctuary.cf.turnstile.dto.ValidationResult.ValidationResultType;
 import com.digitalsanctuary.cf.turnstile.exception.TurnstileConfigurationException;
+import com.digitalsanctuary.cf.turnstile.exception.TurnstileException;
 import com.digitalsanctuary.cf.turnstile.exception.TurnstileNetworkException;
 import com.digitalsanctuary.cf.turnstile.exception.TurnstileValidationException;
 import com.digitalsanctuary.cf.turnstile.metrics.TurnstileMetrics;
@@ -55,6 +59,7 @@ public class TurnstileValidationService {
     private final RestClient turnstileRestClient;
     private final TurnstileConfigProperties properties;
     private final TurnstileMetrics metrics;
+    private final ServiceHealthWindow serviceHealth = new ServiceHealthWindow(System::nanoTime);
 
     // Internal counters (always active, independent of Micrometer)
     private final LongAdder validationCount = new LongAdder();
@@ -148,6 +153,9 @@ public class TurnstileValidationService {
         try {
             ValidationResult result = validateTurnstileResponseDetailed(token, remoteIp);
             return result.isSuccess();
+        } catch (TurnstileException e) {
+            log.debug("Turnstile validation failed: {}", e.getClass().getSimpleName());
+            return false;
         } catch (Exception e) {
             log.error("Unexpected error during Turnstile validation: {}", e.getMessage(), e);
             return false;
@@ -160,7 +168,7 @@ public class TurnstileValidationService {
      * @param token the response token to be validated.
      * @return a ValidationResult object with detailed information about the validation outcome.
      * @throws TurnstileConfigurationException if the service is not properly configured
-     * @throws TurnstileNetworkException if a network error occurs during validation
+     * @throws TurnstileNetworkException if a network error occurs or Cloudflare reports an internal error
      * @throws TurnstileValidationException if the token is rejected by Cloudflare
      */
     public ValidationResult validateTurnstileResponseDetailed(String token) {
@@ -174,15 +182,13 @@ public class TurnstileValidationService {
      * @param remoteIp the remote IP address of the client (optional).
      * @return a ValidationResult object with detailed information about the validation outcome.
      * @throws TurnstileConfigurationException if the service is not properly configured
-     * @throws TurnstileNetworkException if a network error occurs during validation
+     * @throws TurnstileNetworkException if a network error occurs or Cloudflare reports an internal error
      * @throws TurnstileValidationException if the token is rejected by Cloudflare
      */
     public ValidationResult validateTurnstileResponseDetailed(String token, String remoteIp) {
         long startTime = System.currentTimeMillis();
         validationCount.increment();
         metrics.recordValidation();
-
-        log.trace("Starting validation for token: {} with remoteIp: {}", token, remoteIp);
 
         if (token == null) {
             log.warn("Turnstile validation failed: token cannot be null");
@@ -230,27 +236,20 @@ public class TurnstileValidationService {
         log.trace("Making request to Cloudflare Turnstile API at: {}", properties.getUrl());
 
         try {
-            return executeValidationRequest(requestBody);
-        } catch (HttpClientErrorException e) {
-            log.error("Client error during Turnstile validation: {}", e.getMessage(), e);
-            recordError(ValidationResultType.NETWORK_ERROR);
-            throw new TurnstileNetworkException("Client error: " + e.getMessage(), e);
-        } catch (HttpServerErrorException e) {
-            log.error("Server error during Turnstile validation: {}", e.getMessage(), e);
-            recordError(ValidationResultType.NETWORK_ERROR);
-            throw new TurnstileNetworkException("Server error: " + e.getMessage(), e);
-        } catch (ResourceAccessException e) {
-            log.error("Network error during Turnstile validation: {}", e.getMessage(), e);
-            recordError(ValidationResultType.NETWORK_ERROR);
-            throw new TurnstileNetworkException("Network error: " + e.getMessage(), e);
-        } catch (TurnstileValidationException e) {
-            log.debug("Turnstile token rejected by Cloudflare: {}", e.getMessage());
-            recordError(ValidationResultType.INVALID_TOKEN);
-            throw e;
-        } catch (Exception e) {
-            log.error("Unexpected {} during Turnstile validation: {}", e.getClass().getSimpleName(), e.getMessage(), e);
-            recordError(ValidationResultType.NETWORK_ERROR);
-            throw new TurnstileNetworkException("Unexpected error: " + e.getMessage(), e);
+            TurnstileResponse response = executeValidationRequest(requestBody);
+            if (response == null) {
+                log.warn("Turnstile API returned null response");
+                recordError(ValidationResultType.NETWORK_ERROR);
+                return ValidationResult.networkError("Cloudflare returned an empty response");
+            }
+            if (!response.isSuccess()) {
+                throw recordSiteverifyFailure(response.getErrorCodes(), null);
+            }
+            log.debug("Turnstile validation successful");
+            successCount.increment();
+            serviceHealth.record(ValidationResultType.SUCCESS);
+            metrics.recordSuccess();
+            return ValidationResult.success();
         } finally {
             long elapsed = System.currentTimeMillis() - startTime;
             lastResponseTime.set(elapsed);
@@ -264,31 +263,68 @@ public class TurnstileValidationService {
         }
     }
 
-    private ValidationResult executeValidationRequest(Map<String, String> requestBody) {
-        TurnstileResponse response = turnstileRestClient.post().uri(properties.getUrl())
-                .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE).body(requestBody).retrieve().body(TurnstileResponse.class);
-
-        log.debug("Turnstile response: {}", response);
-
-        if (response == null) {
-            log.warn("Turnstile API returned null response");
+    private TurnstileResponse executeValidationRequest(Map<String, String> requestBody) {
+        try {
+            return turnstileRestClient.post().uri(properties.getUrl())
+                    .header(HttpHeaders.CONTENT_TYPE, MediaType.APPLICATION_JSON_VALUE).body(requestBody).retrieve().body(TurnstileResponse.class);
+        } catch (HttpClientErrorException e) {
+            throw recordSiteverifyFailure(readErrorCodes(e), e);
+        } catch (HttpServerErrorException e) {
+            log.error("Server error during Turnstile validation: {}", e.getStatusCode());
             recordError(ValidationResultType.NETWORK_ERROR);
-            return ValidationResult.networkError("Cloudflare returned an empty response");
+            throw new TurnstileNetworkException("Server error: " + e.getStatusCode(), e);
+        } catch (ResourceAccessException e) {
+            log.error("Network error during Turnstile validation: {}", e.getMessage(), e);
+            recordError(ValidationResultType.NETWORK_ERROR);
+            throw new TurnstileNetworkException("Network error: " + e.getMessage(), e);
+        } catch (RuntimeException e) {
+            log.error("Unexpected {} during Turnstile validation", e.getClass().getSimpleName());
+            recordError(ValidationResultType.NETWORK_ERROR);
+            throw new TurnstileNetworkException("Unexpected error during Turnstile validation", e);
         }
+    }
 
-        if (response.isSuccess()) {
-            log.debug("Turnstile validation successful");
-            successCount.increment();
-            metrics.recordSuccess();
-            return ValidationResult.success();
-        } else {
-            log.warn("Turnstile validation failed with error codes: {}", response.getErrorCodes());
-            throw new TurnstileValidationException("Token validation failed", response.getErrorCodes());
+    private List<String> readErrorCodes(HttpClientErrorException error) {
+        if (error.getStatusCode() == HttpStatus.BAD_REQUEST) {
+            try {
+                TurnstileResponse response = error.getResponseBodyAs(TurnstileResponse.class);
+                if (response != null && !response.isSuccess()) {
+                    return response.getErrorCodes();
+                }
+            } catch (RestClientException | IllegalStateException ignored) {
+                // A non-Siteverify response or a custom client without a decoder is still an HTTP failure.
+            }
         }
+        return List.of();
+    }
+
+    private TurnstileException recordSiteverifyFailure(List<String> errorCodes, HttpClientErrorException httpError) {
+        List<String> codes = errorCodes == null ? List.of() : errorCodes;
+        if (codes.contains("invalid-input-secret") || codes.contains("missing-input-secret")) {
+            log.error("Cloudflare rejected the Turnstile secret");
+            recordError(ValidationResultType.CONFIGURATION_ERROR);
+            return new TurnstileConfigurationException("Cloudflare rejected the Turnstile secret", httpError);
+        }
+        if (codes.contains("internal-error")) {
+            log.error("Cloudflare reported an internal error");
+            recordError(ValidationResultType.NETWORK_ERROR);
+            return new TurnstileNetworkException("Cloudflare reported an internal error", httpError);
+        }
+        // Keep the existing token-rejection fallback for a negative Siteverify result. An HTTP error
+        // needs an explicit token code before it can be excluded from service health.
+        if (httpError == null || codes.contains("invalid-input-response") || codes.contains("missing-input-response")
+                || codes.contains("timeout-or-duplicate")) {
+            recordError(ValidationResultType.INVALID_TOKEN);
+            return new TurnstileValidationException("Token validation failed", codes);
+        }
+        log.error("Client error during Turnstile validation: {}", httpError.getStatusCode());
+        recordError(ValidationResultType.NETWORK_ERROR);
+        return new TurnstileNetworkException("Client error: " + httpError.getStatusCode(), httpError);
     }
 
     private void recordError(ValidationResultType resultType) {
         errorCount.increment();
+        serviceHealth.record(resultType);
         metrics.recordError(resultType);
 
         switch (resultType) {
@@ -390,6 +426,25 @@ public class TurnstileValidationService {
     public double getErrorRate() {
         long total = validationCount.sum();
         return total > 0 ? (double) errorCount.sum() * 100 / total : 0;
+    }
+
+    /**
+     * Returns the most recent 20 service outcomes within the last five minutes as a single snapshot.
+     * Input errors and rejected tokens are excluded from both the failure count and the sample size.
+     *
+     * @return recent service statistics, independent of the lifetime {@link #getErrorRate()}
+     */
+    public ServiceHealth getServiceHealth() {
+        return serviceHealth.snapshot();
+    }
+
+    /**
+     * Recent service statistics for health checks.
+     *
+     * @param sampleCount number of successes, network errors and configuration errors
+     * @param errorRate percentage of those samples that were errors, or zero for an empty sample
+     */
+    public record ServiceHealth(int sampleCount, double errorRate) {
     }
 
     /**
