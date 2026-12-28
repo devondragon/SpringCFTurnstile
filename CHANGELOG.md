@@ -1,3 +1,14 @@
+## [2.1.1] - 2026-12-28
+
+### Fixed
+
+- Missing, malformed, and rejected tokens no longer cause false outages in `/actuator/health` or hide service failures. The indicator checks recent network and configuration failures and lets old failures expire. [Issue #133](https://github.com/devondragon/SpringCFTurnstile/issues/133) · [PR #134](https://github.com/devondragon/SpringCFTurnstile/pull/134)
+- Siteverify secret errors now count as configuration failures. Cloudflare's `internal-error` counts as a service failure even with HTTP 200.
+
+### Monitoring
+
+- The new `serviceErrorRate` and `serviceSampleCount` details explain health decisions. The lifetime `errorRate` and aggregate Micrometer counters still include all failed validations. See the [upgrade notes](docs/RELEASE-NOTES-2.1.1.md) for the thresholds and detailed exception changes.
+
 ## [2.1.0] - 2026-08-09
 # Changelog
 
